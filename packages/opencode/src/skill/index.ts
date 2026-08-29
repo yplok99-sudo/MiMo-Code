@@ -32,11 +32,18 @@ export const Info = z.object({
   aliases: z.array(z.string()).optional(),
   location: z.string(),
   content: z.string(),
+  // Model reachability, distinct from authorization. When true the model never
+  // sees the skill (no system-prompt catalog entry, no skill tool description
+  // entry, no skill_search hit) and the skill tool refuses to load it; a user
+  // slash invocation still works. Authorization stays with permission.skill,
+  // where `deny` means unusable by anyone.
   disable_model_invocation: z.boolean().optional(),
   bundled: z.boolean().optional(),
 })
 export type Info = z.infer<typeof Info>
 
+// Kebab-case in frontmatter to match Claude Code and the agentskills.io open
+// standard, so a skill folder stays portable in both directions.
 const Frontmatter = Info.pick({ name: true, description: true, aliases: true }).extend({
   "disable-model-invocation": z.boolean().optional(),
 })
@@ -46,7 +53,7 @@ export const InvalidError = NamedError.create(
   z.object({
     path: z.string(),
     message: z.string().optional(),
-    issues: z.custom<z.core.\[]>().optional(),
+    issues: z.custom<z.core.$ZodIssue[]>().optional(),
   }),
 )
 
@@ -93,7 +100,7 @@ const add = Effect.fnUntraced(function* (state: State, match: string, bundledRoo
       Effect.fnUntraced(function* (err) {
         const message = ConfigMarkdown.FrontmatterError.isInstance(err)
           ? err.data.message
-          : \Failed to parse skill \\
+          : `Failed to parse skill ${match}`
         const { Session } = yield* Effect.promise(() => import("@/session"))
         yield* bus.publish(Session.Event.Error, { error: new NamedError.Unknown({ message }).toObject() })
         log.error("failed to load skill", { skill: match, err })
@@ -111,6 +118,7 @@ const add = Effect.fnUntraced(function* (state: State, match: string, bundledRoo
   const existing = state.skills[parsed.data.name]
 
   if (existing) {
+    // User overrides always win: bundled must not overwrite non-bundled
     if (isBundled && !existing.bundled) return
     if (!isBundled && existing.bundled) {
       log.info("user skill overrides bundled", { name: parsed.data.name, location: match })
@@ -154,7 +162,7 @@ const scan = Effect.fnUntraced(function* (
   }).pipe(
     Effect.catch((error) => {
       if (!opts?.scope) return Effect.die(error)
-      log.error(\ailed to scan \ skills\, { dir: root, error })
+      log.error(`failed to scan ${opts.scope} skills`, { dir: root, error })
       return Effect.succeed([] as string[])
     }),
   )
@@ -171,6 +179,7 @@ const discoverStableSkills = Effect.fnUntraced(function* (
   const state: ScanState = { matches: new Set(), dirs: new Set() }
   const bundledRoots: string[] = []
 
+  // Extract builtin skills to disk first (user skills with same name override)
   if (!Flag.MIMOCODE_DISABLE_BUILTIN_SKILLS) {
     const builtinSkillRoot = yield* extractBuiltinBundle(fsys).pipe(
       Effect.catch(() => Effect.succeed(undefined)),
@@ -193,6 +202,7 @@ const discoverStableSkills = Effect.fnUntraced(function* (
     }
   }
 
+  // Extract compose skills to disk (user skills with same name override)
   if (!Flag.MIMOCODE_DISABLE_COMPOSE_SKILLS) {
     const composeSkillRoot = yield* extractComposeBundle(fsys).pipe(
       Effect.catch(() => Effect.succeed(undefined)),
@@ -344,6 +354,8 @@ export const layer = Layer.effect(
       return (yield* InstanceState.get(discovered)).dirs
     })
 
+    // Authorization only: `deny` means unusable by anyone, so this is also the
+    // set a user slash invocation resolves against.
     const available = Effect.fn("Skill.available")(function* (agent?: Agent.Info) {
       const s = yield* InstanceState.get(state)
       let list: Info[] = Object.values(s.skills)
@@ -353,6 +365,8 @@ export const layer = Layer.effect(
       return list.filter((skill) => Permission.evaluate("skill", skill.name, agent.permission).action !== "deny")
     })
 
+    // Everything the model is allowed to see or act on. Anything the model can
+    // reach must come from here, never from `available` or `all`.
     const modelInvocable = Effect.fn("Skill.modelInvocable")(function* (agent?: Agent.Info) {
       return (yield* available(agent)).filter((skill) => !skill.disable_model_invocation)
     })
@@ -383,9 +397,9 @@ export function fmt(list: Info[], opts: { verbose: boolean }) {
         .toSorted((a, b) => a.name.localeCompare(b.name))
         .flatMap((skill) => [
           "  <skill>",
-          \    <name>\</name>\,
-          \    <description>\</description>\,
-          \    <location>\</location>\,
+          `    <name>${skill.name}</name>`,
+          `    <description>${skill.description}</description>`,
+          `    <location>${pathToFileURL(skill.location).href}</location>`,
           "  </skill>",
         ]),
       "</available_skills>",
@@ -396,8 +410,9 @@ export function fmt(list: Info[], opts: { verbose: boolean }) {
     "## Available Skills",
     ...list
       .toSorted((a, b) => a.name.localeCompare(b.name))
-      .map((skill) => \- **\**: \\),
+      .map((skill) => `- **${skill.name}**: ${skill.description}`),
   ].join("\n")
 }
 
 export * as Skill from "."
+
