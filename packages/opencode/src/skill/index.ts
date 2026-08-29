@@ -271,9 +271,18 @@ const discoverSkills = Effect.fnUntraced(function* (
   }
 
   const cfg = yield* config.get()
+  // Find project root (parent of .mimocode directory)
+  let projectRoot = directory
+  const configDirs = yield* config.directories()
+  for (const configDir of configDirs) {
+    if (configDir.endsWith(".mimocode") && (yield* fsys.isDir(configDir))) {
+      projectRoot = path.dirname(configDir)
+      break
+    }
+  }
   for (const item of cfg.skills?.paths ?? []) {
     const expanded = item.startsWith("~/") ? path.join(os.homedir(), item.slice(2)) : item
-    const dir = path.isAbsolute(expanded) ? expanded : path.join(directory, expanded)
+    const dir = path.isAbsolute(expanded) ? expanded : path.join(projectRoot, expanded)
     if (!(yield* fsys.isDir(dir))) {
       log.warn("skill path not found", { path: dir })
       continue
@@ -406,3 +415,4 @@ export function fmt(list: Info[], opts: { verbose: boolean }) {
 }
 
 export * as Skill from "."
+
